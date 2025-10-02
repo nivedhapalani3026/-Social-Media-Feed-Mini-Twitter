@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Mini Twitter — Social Feed</title>
+  <style>
+    :root{--bg:#0f1724;--card:#e6e7ea;--muted:#101112;--accent:#1d9bf0;--glass:rgba(255,255,255,0.03)}
+    *{box-sizing:border-box}
+    body{margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,Arial;background:linear-gradient(180deg,#839ee8 0%,#839ee8 100%);color:#050505;padding:24px;}
+    .app{max-width:900px;margin:0 auto;display:grid;grid-template-columns:1fr 320px;gap:20px}
+    header{grid-column:1/-1;display:flex;justify-content:space-between;align-items:center}
+    h1{margin:0;font-size:20px}
+    .card{background:var(--card);padding:14px;border-radius:12px;box-shadow:0 6px 20px rgba(2,6,23,.6)}
+    #compose{display:flex;gap:10px;align-items:flex-start}
+    #compose textarea{flex:1;background:transparent;border:1px solid rgba(255,255,255,0.03);padding:10px;border-radius:8px;color:inherit;resize:none}
+    #compose button{background:linear-gradient(90deg,var(--accent),#2db4ff);border:none;padding:8px 12px;border-radius:8px;color:#02233a;cursor:pointer}
+    .post{border-radius:10px;padding:12px;margin-bottom:12px;background:linear-gradient(180deg,rgba(255,255,255,0.02),transparent);border:1px solid rgba(255,255,255,0.02)}
+    .post .meta{display:flex;justify-content:space-between;gap:10px;font-size:13px;color:var(--muted)}
+    .buttons{display:flex;gap:12px;margin-top:8px}
+    .btn{cursor:pointer;border:none;background:transparent;color:var(--muted);display:inline-flex;align-items:center;gap:6px}
+    .btn.liked{color:var(--accent);font-weight:600}
+    .comments{margin-top:8px;font-size:14px}
+    .comment{padding:6px 8px;border-radius:8px;background:var(--glass);margin-bottom:6px}
+    .sidebar h3{margin-top:0}
+    .login{display:flex;gap:8px}
+    .tiny{font-size:12px;color:var(--muted)}
+    #loader{padding:12px;text-align:center;color:var(--muted)}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h1>Mini Twitter — Feed</h1>
+      <div class="tiny">Logged in as <strong id="current-user">—</strong></div>
+    </header>
+
+    <main>
+      <section class="card" id="composer-card">
+        <form id="compose">
+          <textarea id="content" rows="3" placeholder="What's happening? (280 chars)" maxlength="280"></textarea>
+          <div style="display:flex;flex-direction:column;align-items:flex-end">
+            <button type="submit">Post</button>
+            <div class="tiny" style="margin-top:8px">Press <kbd>Ctrl+Enter</kbd> to post</div>
+          </div>
+        </form>
+      </section>
+
+      <section class="card" id="feed-card">
+        <div id="feed"></div>
+        <div id="loader">Scroll to load more posts</div>
+      </section>
+    </main>
+
+    <aside class="card sidebar">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <h3>Your profile</h3>
+        <button id="logoutBtn" class="tiny">Logout</button>
+      </div>
+      <div id="auth-area"></div>
+      <hr style="margin:12px 0;border:none;border-top:1px solid rgba(255,255,255,0.02)" />
+      <h4>Storage</h4>
+      <div class="tiny">Posts saved: <span id="posts-count">0</span></div>
+      <div class="tiny">LocalStorage key: <code>mini_twitter_posts</code></div>
+    </aside>
+  </div>
+
+  <script type="module">
+    // Create module blobs so we can "import" modules from the same single-file HTML.
+    const feedModuleCode = `
+      export class Post {
+        constructor({id,user,content,likes=0,liked=false,comments=[]}){
+          this.id = id || ('p_'+Math.random().toString(36).slice(2,9));
+          this.user = user || {name:'Anonymous'};
+          this.content = content || '';
+          this.likes = likes;
+          this.liked = liked;
+          this.comments = comments;
+        }
+
+        toggleLike(){
+          this.liked = !this.liked;
+          this.likes += this.liked ? 1 : -1;
+        }
+
+        addComment(comment){
+          if(comment && comment.trim()){
+            this.comments.push({id: 'c_'+Math.random().toString(36).slice(2,9), text: comment.trim(), user: this.user});
+          }
+        }
+      }
+
+      export class Feed {
+        constructor(storageKey='mini_twitter_posts'){
+          this.storageKey = storageKey;
+          this.posts = [];
+          this.loadFromStorage();
+        }
+
+        loadFromStorage(){
+          try{
+            const raw = localStorage.getItem(this.storageKey);
+            this.posts = raw ? JSON.parse(raw) : [];
+          }catch(e){
+            console.error('Failed to load posts', e);
+            this.posts = [];
+          }
+        }
+
+        saveToStorage(){
+          localStorage.setItem(this.storageKey, JSON.stringify(this.posts));
+        }
+
+        addPost(post){
+          this.posts.unshift(post);
+          this.saveToStorage();
+        }
+
+        updatePost(updated){
+          this.posts = this.posts.map(p => p.id===updated.id ? updated : p);
+          this.saveToStorage();
+        }
+
+        getPosts(){
+          return this.posts;
+        }
+
+        mergeExternal(postsArray){
+          // accept array of plain objects and add them without duplicates
+          postsArray.forEach(p=>{
+            if(!this.posts.find(x=>x.id===p.id)) this.posts.push(p);
+          })
+          this.saveToStorage();
+        }
+      }
+    `;
+
+    const authModuleCode = `
+      export function getCurrentUser(){
+        const raw = sessionStorage.getItem('mini_twitter_user');
+        if(raw) return JSON.parse(raw);
+        return null;
+      }
+      export function login(name){
+        const user = {id: 'u_'+Math.random().toString(36).slice(2,8), name};
+        sessionStorage.setItem('mini_twitter_user', JSON.stringify(user));
+        return user;
+      }
+      export function logout(){
+        sessionStorage.removeItem('mini_twitter_user');
+      }
+    `;
+
+    function blobURL(code){
+      return URL.createObjectURL(new Blob([code],{type:'text/javascript'}));
+    }
+
+    const feedModuleUrl = blobURL(feedModuleCode);
+    const authModuleUrl = blobURL(authModuleCode);
+
+    const [{Post,Feed}, authModule] = await Promise.all([
+      import(feedModuleUrl),
+      import(authModuleUrl)
+    ]).then(results=>results);
+
+    const {getCurrentUser, login, logout} = authModule;
+
+    // --- App State ---
+    const feed = new Feed();
+    const currentUser = getCurrentUser() || login('Nive'); // default user if none
+    document.getElementById('current-user').textContent = currentUser.name;
+
+    // UI refs
+    const feedEl = document.getElementById('feed');
+    const composeForm = document.getElementById('compose');
+    const contentInput = document.getElementById('content');
+    const postsCount = document.getElementById('posts-count');
+    const authArea = document.getElementById('auth-area');
+    const logoutBtn = document.getElementById('logoutBtn');
+
+    function renderPostCard(postObj){
+      // destructure props when rendering
+      const {id,user,content,likes,comments,liked} = postObj;
+
+      const container = document.createElement('article');
+      container.className = 'post';
+      container.dataset.id = id;
+
+      container.innerHTML = `
+        <div class="meta"><div><strong>${user.name}</strong></div><div class="tiny">id: ${id}</div></div>
+        <div class="content" style="margin-top:8px">${escapeHTML(content)}</div>
+        <div class="buttons">
+          <button class="btn like-btn ${liked? 'liked':''}" data-action="like">❤ <span class="like-count">${likes}</span></button>
+          <button class="btn" data-action="comment">💬 ${comments.length}</button>
+        </div>
+        <div class="comments" data-comments></div>
+        <form class="comment-form" style="margin-top:8px;display:flex;gap:8px">
+          <input placeholder="Write a comment" style="flex:1;padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,0.03)" />
+          <button type="submit" class="tiny">Reply</button>
+        </form>
+      `;
+
+      const commentsEl = container.querySelector('[data-comments]');
+      commentsEl.innerHTML = postObj.comments.map(c=>`<div class="comment"><strong>${c.user?.name || user.name}:</strong> ${escapeHTML(c.text)}</div>`).join('') || '';
+
+      // Event handling
+      container.querySelector('.like-btn').addEventListener('click', ()=>{
+        postObj.liked = !postObj.liked;
+        postObj.likes += postObj.liked?1:-1;
+        feed.updatePost(postObj);
+        renderFeed();
+      });
+
+      container.querySelector('.comment-form').addEventListener('submit', (e)=>{
+        e.preventDefault();
+        const input = e.target.querySelector('input');
+        const text = input.value.trim();
+        if(!text) return;
+        postObj.comments.push({id:'c_'+Math.random().toString(36).slice(2,8), text, user: currentUser});
+        input.value = '';
+        feed.updatePost(postObj);
+        renderFeed();
+      });
+
+      return container;
+    }
+
+    function escapeHTML(str){
+      return str.replace(/[&<>"']/g, s=>({
+        '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;"
+      })[s]);
+    }
+
+    function renderFeed(){
+      feedEl.innerHTML = '';
+      const posts = feed.getPosts();
+      posts.forEach(p=>{
+        feedEl.appendChild(renderPostCard(p));
+      });
+      postsCount.textContent = posts.length;
+    }
+
+    // Compose new post
+    composeForm.addEventListener('submit', e=>{
+      e.preventDefault();
+      const text = contentInput.value.trim();
+      if(!text) return;
+      const newPost = new Post({user: currentUser, content: text, likes:0, comments:[]});
+      feed.addPost(newPost);
+      contentInput.value = '';
+      renderFeed();
+    });
+
+    // Ctrl+Enter to post
+    contentInput.addEventListener('keydown', (e)=>{
+      if(e.ctrlKey && e.key === 'Enter') composeForm.requestSubmit();
+    });
+
+    // AUTH UI
+    function renderAuth(){
+      const user = getCurrentUser();
+      authArea.innerHTML = user ? `<div><strong>${user.name}</strong></div><div class="tiny">Session user</div>` : `
+        <div class="login">
+          <input id="loginName" placeholder="Your name" />
+          <button id="loginBtn">Login</button>
+        </div>`;
+
+      if(!user){
+        document.getElementById('loginBtn').addEventListener('click', ()=>{
+          const nm = document.getElementById('loginName').value.trim();
+          if(!nm) return alert('Provide a name');
+          const u = login(nm);
+          document.getElementById('current-user').textContent = u.name;
+          renderAuth();
+        });
+      }
+    }
+
+    logoutBtn.addEventListener('click', ()=>{
+      logout();
+      location.reload();
+    })
+
+    renderAuth();
+
+    // --- Async fetch external posts (JSONPlaceholder) with error handling ---
+    async function fetchExternalPosts(limit=5, start=0){
+      const loader = document.getElementById('loader');
+      loader.textContent = 'Loading...';
+      try{
+        const res = await fetch('https://jsonplaceholder.typicode.com/posts?_start='+start+'&_limit='+limit);
+        if(!res.ok) throw new Error('Network response not ok');
+        const data = await res.json();
+        // map to our post shape
+        const mapped = data.map(d=>({id: 'ext_'+d.id, user:{name: 'User '+d.userId}, content: d.title + '\n\n'+d.body, likes: Math.floor(Math.random()*20), liked:false, comments: []}));
+        feed.mergeExternal(mapped);
+        renderFeed();
+        loader.textContent = 'Scroll to load more posts';
+        return mapped.length;
+      }catch(err){
+        console.error('Failed to fetch', err);
+        loader.textContent = 'Failed to load posts — showing local posts.';
+        return 0;
+      }
+    }
+
+    // Infinite scroll with IntersectionObserver
+    let pageStart = 0;
+    const observerTarget = document.getElementById('loader');
+    const io = new IntersectionObserver(async (entries)=>{
+      for(const ent of entries){
+        if(ent.isIntersecting){
+          const got = await fetchExternalPosts(5, pageStart);
+          pageStart += got;
+          if(got === 0) io.disconnect();
+        }
+      }
+    },{root:null,rootMargin:'0px',threshold:1.0});
+    io.observe(observerTarget);
+
+    // If no posts yet, create demo posts
+    if(feed.getPosts().length === 0){
+      const demo = [
+        new Post({user: currentUser, content:'Welcome to Mini Twitter! This is a demo post. Try liking and commenting.'}),
+        new Post({user: {name:'Alice'}, content:'This feed stores posts in localStorage. Reload the page to see persistence.'}),
+      ];
+      demo.forEach(p=>feed.addPost(p));
+      renderFeed();
+    } else {
+      renderFeed();
+    }
+
+    // Cleanup blob URLs on unload
+    window.addEventListener('unload', ()=>{
+      URL.revokeObjectURL(feedModuleUrl);
+      URL.revokeObjectURL(authModuleUrl);
+    });
+
+  </script>
+
+</body>
+</html>
